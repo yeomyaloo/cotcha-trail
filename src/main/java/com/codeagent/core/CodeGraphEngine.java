@@ -1,6 +1,7 @@
 package com.codeagent.core;
 
 import com.codeagent.core.frontend.FrontendGraph;
+import com.codeagent.core.network.NetworkScanner;
 import com.codeagent.core.java.JavaLanguage;
 import com.codeagent.core.golang.GoLanguage;
 import com.codeagent.core.kotlin.KotlinLanguage;
@@ -67,6 +68,8 @@ public final class CodeGraphEngine {
                 parser.contribute(normalized, draft, parseErrors);
             }
         }
+        // 웹 프레임워크 밖에서 여는 포트·원격 디버거·리버스 셸 흔적 (언어 공통, 줄 단위)
+        NetworkScanner.contribute(normalized, draft);
         return new Result(draft, List.copyOf(parseErrors), Collections.unmodifiableSet(languages));
     }
 }

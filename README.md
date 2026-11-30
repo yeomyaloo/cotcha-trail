@@ -71,7 +71,7 @@ repositories {
 }
 
 dependencies {
-    implementation 'com.codeagent:core-code-agent:0.25.1'   // bump the number to upgrade
+    implementation 'com.codeagent:core-code-agent:0.26.0'   // bump the number to upgrade
 }
 ```
 
@@ -103,10 +103,10 @@ Only the shared engine was pulled out, because a Spring Boot application cannot 
 ```
 cotcha-trail                                         consumers
 bump version in build.gradle
-git tag v0.25.1 && git push origin v0.25.1
+git tag v0.26.0 && git push origin v0.26.0
    │ GitHub Actions: tests on 4 OSes, then ./gradlew publish
    ▼
-GitHub Packages  com.codeagent:core-code-agent:0.25.1  ◀── implementation '…:0.25.1'
+GitHub Packages  com.codeagent:core-code-agent:0.26.0  ◀── implementation '…:0.26.0'
                                                           Gradle downloads it at build time
 ```
 
@@ -189,6 +189,9 @@ Android notes (`android` package, only when `AndroidManifest.xml` is present):
 - `AndroidDetector` adds, on the Kotlin graph: socket entry points (functions that call `ServerSocket.accept()`, props `kind=socket`, `transport=tcp|tls`), manifest `exported` component entry points (`kind=android-component`), a CLEARTEXT sink for `usesCleartextTraffic` (props `mobile=true`), a MISSING_AUTH sink when a WebSocket handshake (`101 Switching Protocols` / `Sec-WebSocket-Accept`) is written in a class with no token/PIN/authorization check, and a TOKEN_STORAGE sink for `SharedPreferences` `putString` of a token-like key. `AndroidSinkRules` adds the TLS-less `ServerSocket` (CLEARTEXT) and `WebView.addJavascriptInterface` (WEBVIEW_JS) rules, merged with `SinkRules`.
 - The RFC6455 WebSocket handshake uses SHA-1 by design; `MessageDigest.getInstance("SHA-1")` next to a handshake signal is not a WEAK_CRYPTO sink. Other weak hashes are still flagged, and the algorithm is kept on the sink as `algorithm`.
 
+Network notes (all languages):
+- `NetworkScanner` runs after the language parsers on backend source files (tests, `vendor`, `node_modules`, build output skipped) and on `package.json`. Its sinks have `network=true`, a `LISTENER` or `BACKDOOR` category and no entry-point path. HTTP servers started by the web framework (`app.listen`, `http.createServer(app)`, `http.ListenAndServe`) are not listeners here; their routes are entry points. A listener is not a flaw by itself: who can reach it and whether it checks the caller decides.
+
 Node.js notes:
 - Detected without configuration: a `package.json` (outside `node_modules`, `dist`…) that depends on express, koa, fastify, @nestjs/core, hapi, restify, hono or next. Parsed with tree-sitter (`tree-sitter-javascript`, `tree-sitter-typescript`, MIT). Nodes carry `language=node`.
 - Browser code folders (`public`, `static`, `client`, `frontend`, `web`), tests, `.d.ts` and minified files are skipped. The line-based frontend scanner still runs on backend files for secrets; its findings there get `frontend=false` and a CALLS edge from the enclosing Node function, so they have entry paths too.
@@ -255,6 +258,7 @@ Python notes:
 | 2-22 | Node.js routes that Juice Shop runs exposed: finale-rest generated REST routes (template paths expanded from the model loop, explicit guard routes merged), path-scoped `app.use` that serves files or responds as `ANY` endpoints (`/ftp`, `/encryptionkeys`, `/support/logs`, `/metrics`), registration order for middleware. Juice Shop entry points 99 → 175 | ✅ Done (v0.24.0) |
 | 2-23 | Node.js middleware order across mounts: a parent's `app.use` registered after `app.use('/x', router)` is not a guard on that router's routes (Juice Shop's trailing error handler and SPA fallback no longer show up as guards) | ✅ Done (v0.25.0) |
 | 2-24 | Node.js speed: the table of local names is built once per function instead of on every call lookup. Large route files (hundreds of routes in one function) were quadratic; Juice Shop analysis 120 s → 11 s, same graph | ✅ Done (v0.25.1) |
+| 2-25 | Network listeners and backdoors in every backend language (new `network` package, line scan): sockets opened outside the web framework (`net.createServer`, `net.Listen`, `ServerSocket`, `TcpListener`, `socket.bind`, `TCPServer`…) and remote debuggers (`inspector.open`, `--inspect=0.0.0.0`, `net/http/pprof`, `debugpy.listen`, Flask `debug=True`, JDWP) as `LISTENER`; reverse-shell traces (`/dev/tcp`, `nc -e`, `bash -i`, `pty.spawn`, `os.dup2(sock.fileno())`, or an outbound socket and a spawned shell in the same file) as `BACKDOOR` | ✅ Done (v0.26.0) |
 
 ## Development
 
@@ -283,7 +287,8 @@ src/main/java/com/codeagent/core/
 ├── php/                      PhpLanguage (graph), PhpProject (namespaces, classes, types), PhpRoutes (Laravel, Symfony, Slim, CodeIgniter, plain scripts)
 ├── golang/                   GoLanguage (graph), GoProject (packages, types, type inference), GoRoutes (net/http, gin, echo, chi, gorilla, fiber)
 ├── node/                     NodeLanguage (detection, graph), NodeProject (modules, imports, values), NodeRoutes (Express/Koa/Fastify/NestJS/Next.js)
-└── frontend/                 FrontendGraph, FrontendScanner (JS/TS/Vue/HTML)
+├── frontend/                 FrontendGraph, FrontendScanner (JS/TS/Vue/HTML)
+└── network/                  NetworkScanner (sockets outside the web framework, remote debuggers, reverse shells; every language)
 src/test/                     unit tests and sample apps (vulnerable-app, idor-app, owasp-app, fastapi-app)
 docs/design.md                design notes (Korean)
 ```
@@ -355,10 +360,10 @@ cotcha-trail  [엔진, 라이브러리]  <── 의존 ── cotcha-net     [S
 ```
 cotcha-trail                                         쓰는 쪽
 build.gradle 의 version 올리기
-git tag v0.25.1 && git push origin v0.25.1
+git tag v0.26.0 && git push origin v0.26.0
    │ GitHub Actions: 4개 OS 테스트 → ./gradlew publish
    ▼
-GitHub Packages  com.codeagent:core-code-agent:0.25.1  ◀── implementation '…:0.25.1'
+GitHub Packages  com.codeagent:core-code-agent:0.26.0  ◀── implementation '…:0.26.0'
                                                           빌드할 때 Gradle 이 받아 옴
 ```
 
@@ -441,6 +446,9 @@ Kotlin 참고:
 - `AndroidDetector` 가 Kotlin 그래프에 더한다: 소켓 진입점(`ServerSocket.accept()` 를 부르는 함수, props `kind=socket`, `transport=tcp|tls`), 매니페스트 `exported` 컴포넌트 진입점(`kind=android-component`), `usesCleartextTraffic` 에 대한 CLEARTEXT 위험 지점(props `mobile=true`), 토큰/PIN/인증 검사가 클래스에 없는 WebSocket 핸드셰이크(`101 Switching Protocols`/`Sec-WebSocket-Accept`)에 대한 MISSING_AUTH, `SharedPreferences` 에 토큰류 키를 `putString` 하는 TOKEN_STORAGE. `AndroidSinkRules` 는 TLS 없는 `ServerSocket`(CLEARTEXT)·`WebView.addJavascriptInterface`(WEBVIEW_JS) 규칙을 `SinkRules` 와 합쳐 쓴다.
 - RFC6455 WebSocket 핸드셰이크는 원래 SHA-1 을 쓴다. 핸드셰이크 신호 옆의 `MessageDigest.getInstance("SHA-1")` 은 WEAK_CRYPTO 로 보지 않는다. 다른 약한 해시는 그대로 잡고, 알고리즘은 위험 지점에 `algorithm` 으로 남긴다.
 
+네트워크 참고 (모든 언어):
+- `NetworkScanner` 는 언어 파서 뒤에 백엔드 소스 파일(테스트·`vendor`·`node_modules`·빌드 결과 제외)과 `package.json` 을 줄 단위로 본다. 위험 지점에는 `network=true` 와 `LISTENER`·`BACKDOOR` 분류가 붙고 진입점 경로는 없다. 웹 프레임워크가 여는 HTTP 서버(`app.listen`, `http.createServer(app)`, `http.ListenAndServe`)는 리스너로 보지 않는다(라우트가 진입점이다). 리스너 자체가 결함은 아니고, 누가 닿을 수 있는지와 상대를 확인하는지가 판단 기준이다.
+
 Node.js 참고:
 - 설정 없이 판별한다: `node_modules`·`dist` 등 밖의 `package.json` 이 express, koa, fastify, @nestjs/core, hapi, restify, hono, next 중 하나에 의존하면 Node 백엔드로 본다. tree-sitter(`tree-sitter-javascript`, `tree-sitter-typescript`, MIT)로 파싱한다. 노드에 `language=node` 가 붙는다.
 - 브라우저 코드 폴더(`public`, `static`, `client`, `frontend`, `web`), 테스트, `.d.ts`, 압축 파일은 건너뛴다. 줄 단위 프론트엔드 검사는 백엔드 파일에서도 비밀값 등을 찾고, 거기서 찾은 것은 `frontend=false` 에 감싼 Node 함수에서 CALLS 로 이어서 진입점 경로가 생긴다.
@@ -507,6 +515,7 @@ Python 참고:
 | 2-22 | Juice Shop 실행이 짚은 Node.js 라우트: finale-rest 가 만드는 REST 라우트(모델 반복문의 템플릿 경로를 펴고, 같은 경로의 guards 라우트를 합침), 파일을 내주거나 응답하는 경로 지정 `app.use` 를 `ANY` 끝점으로(`/ftp`, `/encryptionkeys`, `/support/logs`, `/metrics`), 미들웨어 등록 순서. Juice Shop 진입점 99 → 175 | ✅ 완료 (v0.24.0) |
 | 2-23 | 마운트를 거친 Node.js 미들웨어 순서: `app.use('/x', router)` 보다 뒤에 등록한 바깥 `app.use` 는 그 라우터 라우트의 guards 가 아니다(Juice Shop 맨 끝 오류 처리기·SPA 대체 처리기가 더는 guards 로 나오지 않음) | ✅ 완료 (v0.25.0) |
 | 2-24 | Node.js 속도: 지역 이름 표를 호출을 풀 때마다가 아니라 함수마다 한 번만 만든다. 한 함수에 라우트가 수백 개인 큰 파일에서 제곱으로 느려졌다. Juice Shop 분석 120초 → 11초, 그래프는 같음 | ✅ 완료 (v0.25.1) |
+| 2-25 | 모든 백엔드 언어의 네트워크 리스너·뒷문(새 `network` 패키지, 줄 단위): 웹 프레임워크 밖에서 여는 소켓(`net.createServer`, `net.Listen`, `ServerSocket`, `TcpListener`, `socket.bind`, `TCPServer`…)과 원격 디버거(`inspector.open`, `--inspect=0.0.0.0`, `net/http/pprof`, `debugpy.listen`, Flask `debug=True`, JDWP)를 `LISTENER` 로, 리버스 셸 흔적(`/dev/tcp`, `nc -e`, `bash -i`, `pty.spawn`, `os.dup2(sock.fileno())`, 같은 파일에서 밖으로 잇는 소켓과 셸 실행)을 `BACKDOOR` 로 | ✅ 완료 (v0.26.0) |
 
 ## 개발
 
@@ -530,7 +539,8 @@ src/main/java/com/codeagent/core/
 ├── php/                      PhpLanguage (그래프), PhpProject (namespace·클래스·타입), PhpRoutes (Laravel, Symfony, Slim, CodeIgniter, 순수 스크립트)
 ├── golang/                   GoLanguage (그래프), GoProject (패키지·타입·타입 추론), GoRoutes (net/http, gin, echo, chi, gorilla, fiber)
 ├── node/                     NodeLanguage (판별, 그래프), NodeProject (모듈·import·값), NodeRoutes (Express/Koa/Fastify/NestJS/Next.js)
-└── frontend/                 FrontendGraph, FrontendScanner (JS/TS/Vue/HTML)
+├── frontend/                 FrontendGraph, FrontendScanner (JS/TS/Vue/HTML)
+└── network/                  NetworkScanner (웹 프레임워크 밖의 소켓, 원격 디버거, 리버스 셸. 모든 언어)
 src/test/                     단위 테스트와 예제 앱 (vulnerable-app, idor-app, owasp-app, fastapi-app)
 docs/design.md                설계 문서
 ```
