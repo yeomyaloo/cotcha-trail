@@ -65,6 +65,72 @@ class NetworkScannerTest {
         write("package.json", """
                 { "scripts": { "start": "node --inspect=0.0.0.0:9229 server.js" } }
                 """);
+        write("Dockerfile", """
+                FROM node:20
+                EXPOSE 3000 9229
+                CMD ["node", "--inspect=0.0.0.0:9229", "src/server.js"]
+                """);
+        write("docker-compose.yml", """
+                services:
+                  web:
+                    build: .
+                    ports:
+                      - "3000:3000"
+                  cache:
+                    image: redis:7
+                    ports:
+                      - "6379:6379"
+                  db:
+                    image: postgres:16
+                    ports:
+                      - "127.0.0.1:5432:5432"
+                  mongo:
+                    image: mongo:7
+                    ports:
+                      - target: 27017
+                        published: 27017
+                """);
+        write("infra/network.tf", """
+                resource "aws_security_group" "app" {
+                  ingress {
+                    from_port   = 443
+                    to_port     = 443
+                    protocol    = "tcp"
+                    cidr_blocks = ["0.0.0.0/0"]
+                  }
+                  ingress {
+                    from_port   = 22
+                    to_port     = 22
+                    protocol    = "tcp"
+                    cidr_blocks = ["0.0.0.0/0"]
+                  }
+                  ingress {
+                    from_port   = 5432
+                    to_port     = 5432
+                    protocol    = "tcp"
+                    cidr_blocks = ["10.0.0.0/8"]
+                  }
+                }
+
+                resource "aws_security_group_rule" "everything" {
+                  type        = "ingress"
+                  from_port   = 0
+                  to_port     = 65535
+                  protocol    = "-1"
+                  cidr_blocks = ["0.0.0.0/0"]
+                  security_group_id = aws_security_group.app.id
+                }
+
+                resource "google_compute_firewall" "admin" {
+                  name    = "admin"
+                  network = "default"
+                  allow {
+                    protocol = "tcp"
+                    ports    = ["6379"]
+                  }
+                  source_ranges = ["0.0.0.0/0"]
+                }
+                """);
         write("test/net.test.js", """
                 const net = require('net'); net.createServer();
                 """);
@@ -85,6 +151,20 @@ class NetworkScannerTest {
     @Test
     void 밖으로_잇는_소켓에_셸을_붙이면_뒷문_후보다() {
         assertThat(sinks()).contains("src/update.js:5 BACKDOOR socket + shell", "tools/agent.py:4 BACKDOOR os.dup2");
+    }
+
+    @Test
+    void 배포_설정에서_밖에_연_위험한_포트를_찾는다() {
+        assertThat(sinks()).contains(
+                "Dockerfile:2 EXPOSED_PORT EXPOSE 9229 (Node inspector)",
+                "Dockerfile:3 LISTENER --inspect",
+                "docker-compose.yml:9 EXPOSED_PORT compose ports 6379 (Redis)",
+                "docker-compose.yml:17 EXPOSED_PORT compose ports 27017 (MongoDB)",
+                "infra/network.tf:12 EXPOSED_PORT 0.0.0.0/0 → 22 (SSH)",
+                "infra/network.tf:27 EXPOSED_PORT 0.0.0.0/0 → all ports",
+                "infra/network.tf:38 EXPOSED_PORT 0.0.0.0/0 → 6379 (Redis)");
+        // 웹 포트, localhost 에만 묶은 포트, 내부 대역에만 연 규칙은 보지 않는다
+        assertThat(sinks()).filteredOn(s -> s.contains("EXPOSED_PORT")).hasSize(6);
     }
 
     @Test

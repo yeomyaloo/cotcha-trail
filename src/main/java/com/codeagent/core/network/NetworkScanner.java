@@ -23,6 +23,7 @@ import java.util.regex.Pattern;
  * <ul>
  *   <li>LISTENER (CWE-912): net.createServer, net.Listen, ServerSocket, TcpListener 처럼 HTTP 라우트 목록에 나오지 않는 소켓 서버</li>
  *   <li>LISTENER (CWE-489): 원격 디버거·프로파일러 (inspector.open, --inspect=0.0.0.0, net/http/pprof, debugpy.listen, Flask debug=True)</li>
+ *   <li>EXPOSED_PORT: 배포 설정에서 밖에 연 위험한 포트 ({@link ConfigExposureScanner})</li>
  *   <li>BACKDOOR (CWE-506): 리버스 셸 흔적 (/dev/tcp, nc -e, bash -i, pty.spawn), 또는 같은 파일에서 밖으로 소켓을 잇고 셸을 띄우는 코드</li>
  * </ul>
  * 진입점 경로가 없으므로 파일 → 위험 지점으로만 잇는다. 정상적인 서버일 수도 있으니 누가 닿을 수 있는지, 인증이 있는지는 에이전트가 본다.
@@ -97,7 +98,8 @@ public final class NetworkScanner {
         for (Path file : SourceFiles.find(root, SKIP_DIRS, MAX_BYTES, NetworkScanner::isCandidate)) {
             String rel = SourceFiles.relative(root, file);
             String name = file.getFileName().toString();
-            String language = name.equals("package.json") ? "node" : LANGUAGES.get(extension(name));
+            String language = name.equals("package.json") ? "node"
+                    : ConfigExposureScanner.isCandidate(file) ? "config" : LANGUAGES.get(extension(name));
             List<String> lines;
             try {
                 lines = Files.readAllLines(file, StandardCharsets.UTF_8);
@@ -120,6 +122,8 @@ public final class NetworkScanner {
                 }
             }
         }
+        // 배포 설정 파일의 포트 노출 (Dockerfile, docker-compose, Terraform)
+        result.addAll(ConfigExposureScanner.scan(root));
         return result;
     }
 
@@ -148,6 +152,10 @@ public final class NetworkScanner {
         String lower = name.toLowerCase(Locale.ROOT);
         if (name.equals("package.json")) {
             return true;
+        }
+        // Dockerfile·compose 의 CMD·command 에 있는 --inspect=0.0.0.0, JDWP (Terraform 은 줄 규칙을 보지 않는다)
+        if (ConfigExposureScanner.isCandidate(file)) {
+            return !lower.endsWith(".tf");
         }
         if (!LANGUAGES.containsKey(extension(name)) || lower.endsWith(".d.ts") || lower.contains(".min.")) {
             return false;
