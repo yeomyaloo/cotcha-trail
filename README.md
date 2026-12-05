@@ -71,7 +71,7 @@ repositories {
 }
 
 dependencies {
-    implementation 'com.codeagent:core-code-agent:0.27.0'   // bump the number to upgrade
+    implementation 'com.codeagent:core-code-agent:0.28.0'   // bump the number to upgrade
 }
 ```
 
@@ -103,10 +103,10 @@ Only the shared engine was pulled out, because a Spring Boot application cannot 
 ```
 cotcha-trail                                         consumers
 bump version in build.gradle
-git tag v0.27.0 && git push origin v0.27.0
+git tag v0.28.0 && git push origin v0.28.0
    │ GitHub Actions: tests on 4 OSes, then ./gradlew publish
    ▼
-GitHub Packages  com.codeagent:core-code-agent:0.27.0  ◀── implementation '…:0.27.0'
+GitHub Packages  com.codeagent:core-code-agent:0.28.0  ◀── implementation '…:0.28.0'
                                                           Gradle downloads it at build time
 ```
 
@@ -261,6 +261,7 @@ Python notes:
 | 2-24 | Node.js speed: the table of local names is built once per function instead of on every call lookup. Large route files (hundreds of routes in one function) were quadratic; Juice Shop analysis 120 s → 11 s, same graph | ✅ Done (v0.25.1) |
 | 2-25 | Network listeners and backdoors in every backend language (new `network` package, line scan): sockets opened outside the web framework (`net.createServer`, `net.Listen`, `ServerSocket`, `TcpListener`, `socket.bind`, `TCPServer`…) and remote debuggers (`inspector.open`, `--inspect=0.0.0.0`, `net/http/pprof`, `debugpy.listen`, Flask `debug=True`, JDWP) as `LISTENER`; reverse-shell traces (`/dev/tcp`, `nc -e`, `bash -i`, `pty.spawn`, `os.dup2(sock.fileno())`, or an outbound socket and a spawned shell in the same file) as `BACKDOOR` | ✅ Done (v0.26.0) |
 | 2-26 | Ports exposed by deployment config (`EXPOSED_PORT`): a debugger port in a Dockerfile `EXPOSE`, a docker-compose `ports` entry that publishes a database, cache, Docker API, SSH or debugger port on every interface (not `127.0.0.1`), and Terraform firewall rules (AWS security groups, GCP firewalls, Azure NSG rules) that open such a port or all ports to `0.0.0.0/0`. Web ports (80, 443, 3000…) and egress rules are left out | ✅ Done (v0.27.0) |
+| 2-27 | Flask apps and blueprints built inside functions: `create_app()` factories, `construct_blueprint(...)` functions that return a blueprint (`app.register_blueprint(construct_blueprint(ds), url_prefix=...)`, also through a local variable or another factory), blueprints passed as an argument to a function that adds routes, and routes defined inside `if`/`try`/`with` blocks of a function. changedetection.io: 13 → 126 entry points, 19 → 222 entry point → sink paths | ✅ Done (v0.28.0) |
 
 ## Development
 
@@ -362,10 +363,10 @@ cotcha-trail  [엔진, 라이브러리]  <── 의존 ── cotcha-net     [S
 ```
 cotcha-trail                                         쓰는 쪽
 build.gradle 의 version 올리기
-git tag v0.27.0 && git push origin v0.27.0
+git tag v0.28.0 && git push origin v0.28.0
    │ GitHub Actions: 4개 OS 테스트 → ./gradlew publish
    ▼
-GitHub Packages  com.codeagent:core-code-agent:0.27.0  ◀── implementation '…:0.27.0'
+GitHub Packages  com.codeagent:core-code-agent:0.28.0  ◀── implementation '…:0.28.0'
                                                           빌드할 때 Gradle 이 받아 옴
 ```
 
@@ -520,6 +521,7 @@ Python 참고:
 | 2-24 | Node.js 속도: 지역 이름 표를 호출을 풀 때마다가 아니라 함수마다 한 번만 만든다. 한 함수에 라우트가 수백 개인 큰 파일에서 제곱으로 느려졌다. Juice Shop 분석 120초 → 11초, 그래프는 같음 | ✅ 완료 (v0.25.1) |
 | 2-25 | 모든 백엔드 언어의 네트워크 리스너·뒷문(새 `network` 패키지, 줄 단위): 웹 프레임워크 밖에서 여는 소켓(`net.createServer`, `net.Listen`, `ServerSocket`, `TcpListener`, `socket.bind`, `TCPServer`…)과 원격 디버거(`inspector.open`, `--inspect=0.0.0.0`, `net/http/pprof`, `debugpy.listen`, Flask `debug=True`, JDWP)를 `LISTENER` 로, 리버스 셸 흔적(`/dev/tcp`, `nc -e`, `bash -i`, `pty.spawn`, `os.dup2(sock.fileno())`, 같은 파일에서 밖으로 잇는 소켓과 셸 실행)을 `BACKDOOR` 로 | ✅ 완료 (v0.26.0) |
 | 2-26 | 배포 설정의 포트 노출(`EXPOSED_PORT`): Dockerfile `EXPOSE` 의 디버거 포트, DB·캐시·Docker API·SSH·디버거 포트를 `127.0.0.1` 이 아닌 모든 인터페이스로 내놓는 docker-compose `ports`, 그런 포트나 모든 포트를 `0.0.0.0/0` 에 여는 Terraform 방화벽 규칙(AWS 보안 그룹, GCP 방화벽, Azure NSG). 웹 포트(80, 443, 3000…)와 나가는 규칙은 보지 않는다 | ✅ 완료 (v0.27.0) |
+| 2-27 | 함수 안에서 만든 Flask 앱·블루프린트: `create_app()` 팩터리, 블루프린트를 돌려주는 `construct_blueprint(...)` 함수(`app.register_blueprint(construct_blueprint(ds), url_prefix=...)`, 지역 변수나 다른 팩터리를 거쳐도), 라우트를 다는 함수에 인자로 넘긴 블루프린트, 함수 안 `if`·`try`·`with` 블록에 정의한 라우트. changedetection.io 진입점 13 → 126개, 진입점 → 위험 지점 경로 19 → 222개 | ✅ 완료 (v0.28.0) |
 
 ## 개발
 

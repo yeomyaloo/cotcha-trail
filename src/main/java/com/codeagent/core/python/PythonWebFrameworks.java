@@ -105,11 +105,25 @@ final class PythonWebFrameworks {
     private record Mount(String parent, String prefix) {
     }
 
+    /** 호출 하나와 그 호출이 놓인 범위 (함수 전체 이름, 모듈 최상위면 모듈 이름) */
+    private record ScopedCall(String scope, FunctionInfo context, TSNode call) {
+    }
+
+    /** 함수 안 지역 변수에 팩터리 호출 결과를 넣은 것 (bp = construct_blueprint(...)) */
+    private record PendingAlias(String key, PythonModule module, FunctionInfo context, TSNode call) {
+    }
+
     private final PythonGraphBuilder builder;
     private final java.nio.file.Path root;
     private final List<PythonModule> modules;
     private final CodeGraphDraft draft;
     private final Map<String, FlaskObject> flaskObjects = new LinkedHashMap<>();
+    /** 함수 안 지역 변수(함수 전체 이름.변수) → 그 변수가 가리키는 Flask 객체 키 (팩터리가 돌려준 블루프린트) */
+    private final Map<String, String> localAliases = new LinkedHashMap<>();
+    /** 팩터리 함수 전체 이름 → 그 함수가 돌려주는 Flask 객체 키 (return bp) */
+    private final Map<String, String> factoryReturns = new LinkedHashMap<>();
+    private final Map<String, String> pendingReturns = new LinkedHashMap<>();
+    private final List<PendingAlias> pendingAliases = new ArrayList<>();
     /** DRF 라우터 변수 → register 호출들 */
     private final Map<String, List<TSNode>> drfRegistrations = new LinkedHashMap<>();
     private final Map<String, PythonModule> drfRouterModules = new LinkedHashMap<>();
@@ -123,6 +137,8 @@ final class PythonWebFrameworks {
 
     void addEntryPoints() {
         modules.forEach(this::collectFlaskObjects);
+        modules.forEach(this::collectLocalFlaskObjects);
+        resolveFactories();
         modules.forEach(this::collectFlaskMounts);
         modules.forEach(this::collectDrfRouters);
         modules.forEach(this::addFlaskRoutes);
@@ -168,6 +184,204 @@ final class PythonWebFrameworks {
         });
     }
 
+    /**
+     * 함수 안에서 만든 앱·블루프린트(def create_app(): app = Flask(...), def construct_blueprint(): bp = Blueprint(...); return bp).
+     * 키는 "함수 전체 이름.변수". 다른 호출 결과를 넣은 지역 변수와 return 은 팩터리를 다 모은 뒤 {@link #resolveFactories()} 가 푼다.
+     */
+    private void collectLocalFlaskObjects(PythonModule module) {
+        for (FunctionInfo fn : module.functions.values()) {
+            if (fn.isModuleBody()) {
+                continue;
+            }
+            String scope = fn.qualifiedName();
+            List<TSNode> statements = new ArrayList<>();
+            localStatements(fn.node().getChildByFieldName("body"), statements);
+            for (TSNode statement : statements) {
+                if (statement.getType().equals("return_statement")) {
+                    TSNode value = firstNamedChild(statement);
+                    if (!isNull(value) && value.getType().equals("identifier")) {
+                        pendingReturns.put(scope, scope + "." + module.text(value));
+                    }
+                    continue;
+                }
+                TSNode left = statement.getChildByFieldName("left");
+                TSNode right = statement.getChildByFieldName("right");
+                if (isNull(left) || isNull(right) || !left.getType().equals("identifier") || !right.getType().equals("call")) {
+                    continue;
+                }
+                String key = scope + "." + module.text(left);
+                String callee = builder.qualify(module.text(right.getChildByFieldName("function")), fn, Map.of());
+                if (callee != null && (FLASK_APPS.contains(callee) || FLASK_BLUEPRINTS.contains(callee))) {
+                    TSNode args = right.getChildByFieldName("arguments");
+                    String prefix = PythonGraphBuilder.stringValue(module, PythonGraphBuilder.keywordArgument(module, args, "url_prefix"));
+                    flaskObjects.put(key, new FlaskObject(key, FLASK_APPS.contains(callee) ? "app" : "blueprint",
+                            prefix == null ? "" : prefix, new ArrayList<>(), new ArrayList<>()));
+                } else {
+                    pendingAliases.add(new PendingAlias(key, module, fn, right));
+                }
+            }
+        }
+    }
+
+    /** 함수 몸체의 대입과 return (안에 정의한 함수·클래스 몸체는 빼고, if·with·try 블록 안은 포함) */
+    private static void localStatements(TSNode node, List<TSNode> out) {
+        for (TSNode child : namedChildren(node)) {
+            String type = child.getType();
+            if (type.equals("function_definition") || type.equals("class_definition") || type.equals("decorated_definition")) {
+                continue;
+            }
+            if (type.equals("assignment") || type.equals("return_statement")) {
+                out.add(child);
+                continue;
+            }
+            localStatements(child, out);
+        }
+    }
+
+    /**
+     * 팩터리가 돌려주는 객체, 팩터리 호출 결과를 넣은 지역 변수, 앱·블루프린트를 인자로 받은 함수의 파라미터를 푼다
+     * (팩터리가 다른 팩터리를 부르거나 인자를 다시 넘기는 경우를 위해 몇 번 돈다)
+     */
+    private void resolveFactories() {
+        Map<PythonModule, List<ScopedCall>> calls = new LinkedHashMap<>();
+        modules.forEach(module -> calls.put(module, scopedCalls(module)));
+        for (int round = 0; round < 4; round++) {
+            calls.forEach(this::bindFlaskArguments);
+            pendingReturns.forEach((function, variable) -> {
+                String target = flaskObjects.containsKey(variable) ? variable : localAliases.get(variable);
+                if (target != null) {
+                    factoryReturns.put(function, target);
+                }
+            });
+            for (PendingAlias alias : pendingAliases) {
+                String target = factoryTarget(alias.module(), alias.context(), alias.call());
+                if (target != null) {
+                    localAliases.put(alias.key(), target);
+                }
+            }
+        }
+    }
+
+    /** 앱·블루프린트를 인자로 넘긴 호출 (construct_routes(bp, datastore)): 받는 함수의 그 파라미터를 같은 객체로 본다 */
+    private void bindFlaskArguments(PythonModule module, List<ScopedCall> calls) {
+        for (ScopedCall scoped : calls) {
+            TSNode call = scoped.call();
+            TSNode args = call.getChildByFieldName("arguments");
+            if (isNull(args) || !args.getType().equals("argument_list")) {
+                continue;
+            }
+            String callee = builder.qualify(module.text(call.getChildByFieldName("function")), scoped.context(), Map.of());
+            FunctionInfo target = callee == null ? null : builder.projectFunction(callee);
+            if (target == null || target.isModuleBody() || target.owner() != null) {
+                continue;
+            }
+            List<String> parameters = parameterNames(target);
+            List<TSNode> positional = positionals(args);
+            for (int i = 0; i < positional.size() && i < parameters.size(); i++) {
+                bindArgument(module, scoped.scope(), positional.get(i), target, parameters.get(i));
+            }
+            for (TSNode child : namedChildren(args)) {
+                if (child.getType().equals("keyword_argument")) {
+                    String name = module.text(child.getChildByFieldName("name"));
+                    if (parameters.contains(name)) {
+                        bindArgument(module, scoped.scope(), child.getChildByFieldName("value"), target, name);
+                    }
+                }
+            }
+        }
+    }
+
+    private void bindArgument(PythonModule module, String scope, TSNode argument, FunctionInfo target, String parameter) {
+        if (isNull(argument) || parameter.isEmpty()
+                || !(argument.getType().equals("identifier") || argument.getType().equals("attribute"))) {
+            return;
+        }
+        String key = flaskKey(module, scope, module.text(argument));
+        if (key != null) {
+            localAliases.putIfAbsent(target.qualifiedName() + "." + parameter, key);
+        }
+    }
+
+    /** 함수 파라미터 이름 (순서대로, *args 같은 것은 빈 문자열) */
+    private static List<String> parameterNames(FunctionInfo fn) {
+        PythonModule module = fn.module();
+        List<String> names = new ArrayList<>();
+        for (TSNode parameter : namedChildren(fn.node().getChildByFieldName("parameters"))) {
+            TSNode name = switch (parameter.getType()) {
+                case "identifier" -> parameter;
+                case "typed_parameter" -> firstNamedChild(parameter);
+                case "default_parameter", "typed_default_parameter" -> parameter.getChildByFieldName("name");
+                default -> null;
+            };
+            names.add(isNull(name) || !name.getType().equals("identifier") ? "" : module.text(name));
+        }
+        return names;
+    }
+
+    /** construct_blueprint(...) 처럼 Flask 객체를 돌려주는 팩터리 호출이면 그 객체 키 */
+    private String factoryTarget(PythonModule module, FunctionInfo context, TSNode call) {
+        String callee = builder.qualify(module.text(call.getChildByFieldName("function")), context, Map.of());
+        if (callee == null) {
+            return null;
+        }
+        FunctionInfo function = builder.projectFunction(callee);
+        return factoryReturns.get(function == null ? callee : function.qualifiedName());
+    }
+
+    /**
+     * 식(변수 이름, a.b)이 가리키는 Flask 객체 키. 이름 하나면 안쪽 함수 범위의 지역 변수부터 찾고, 없으면 모듈 변수·import 로 푼다.
+     * @param scope 식이 놓인 범위 (함수 전체 이름, 모듈 최상위면 모듈 이름)
+     */
+    private String flaskKey(PythonModule module, String scope, String expression) {
+        if (expression.matches("\\w+")) {
+            for (String s = scope; s != null && s.length() > module.name.length(); s = parentName(s)) {
+                String key = s + "." + expression;
+                if (flaskObjects.containsKey(key)) {
+                    return key;
+                }
+                if (localAliases.containsKey(key)) {
+                    return localAliases.get(key);
+                }
+            }
+        }
+        String qualified = builder.qualify(expression, module.body, Map.of());
+        if (qualified == null) {
+            return null;
+        }
+        return flaskObjects.containsKey(qualified) ? qualified : localAliases.get(qualified);
+    }
+
+    private FlaskObject flaskObject(PythonModule module, String scope, String expression) {
+        String key = flaskKey(module, scope, expression);
+        return key == null ? null : flaskObjects.get(key);
+    }
+
+    private static String parentName(String qualified) {
+        int dot = qualified.lastIndexOf('.');
+        return dot < 0 ? null : qualified.substring(0, dot);
+    }
+
+    /** 모듈의 모든 호출과 그 범위 (모듈 최상위, 함수마다, 클래스 몸체) */
+    private static List<ScopedCall> scopedCalls(PythonModule module) {
+        List<ScopedCall> result = new ArrayList<>();
+        for (TSNode call : PythonGraphBuilder.calls(module.root, false)) {
+            result.add(new ScopedCall(module.name, module.body, call));
+        }
+        for (FunctionInfo fn : module.functions.values()) {
+            if (!fn.isModuleBody()) {
+                for (TSNode call : PythonGraphBuilder.calls(fn.node(), false)) {
+                    result.add(new ScopedCall(fn.qualifiedName(), fn, call));
+                }
+            }
+        }
+        for (ClassInfo cls : module.classes.values()) {
+            for (TSNode call : PythonGraphBuilder.calls(cls.node(), false)) {
+                result.add(new ScopedCall(cls.qualifiedName(), module.body, call));
+            }
+        }
+        return result;
+    }
+
     /** Namespace("users", path="/users") 의 경로. path 가 없으면 /이름 */
     private static String namespacePath(PythonModule module, TSNode args) {
         String path = PythonGraphBuilder.stringValue(module, PythonGraphBuilder.keywordArgument(module, args, "path"));
@@ -178,9 +392,10 @@ final class PythonWebFrameworks {
         return name == null ? "" : "/" + name;
     }
 
-    /** app.register_blueprint(bp, url_prefix=…), api.add_namespace(ns, path=…), @bp.before_request */
+    /** app.register_blueprint(bp | construct_blueprint(...), url_prefix=…), api.add_namespace(ns, path=…), @bp.before_request */
     private void collectFlaskMounts(PythonModule module) {
-        for (TSNode call : PythonGraphBuilder.calls(module.root, true)) {
+        for (ScopedCall scoped : scopedCalls(module)) {
+            TSNode call = scoped.call();
             TSNode function = call.getChildByFieldName("function");
             if (!function.getType().equals("attribute")) {
                 continue;
@@ -189,10 +404,16 @@ final class PythonWebFrameworks {
             if (!method.equals("register_blueprint") && !method.equals("add_namespace")) {
                 continue;
             }
-            String parent = builder.qualify(module.text(function.getChildByFieldName("object")), module.body, Map.of());
+            String parentExpression = module.text(function.getChildByFieldName("object"));
+            String parent = flaskKey(module, scoped.scope(), parentExpression);
+            if (parent == null) {
+                parent = builder.qualify(parentExpression, module.body, Map.of());
+            }
             TSNode args = call.getChildByFieldName("arguments");
             TSNode first = PythonGraphBuilder.firstPositional(args);
-            FlaskObject child = first == null ? null : flaskObjects.get(builder.qualify(module.text(first), module.body, Map.of()));
+            String childKey = first == null ? null : first.getType().equals("call")
+                    ? factoryTarget(module, scoped.context(), first) : flaskKey(module, scoped.scope(), module.text(first));
+            FlaskObject child = childKey == null ? null : flaskObjects.get(childKey);
             if (parent == null || child == null) {
                 continue;
             }
@@ -204,7 +425,7 @@ final class PythonWebFrameworks {
             for (String decorator : fn.decorators()) {
                 int dot = decorator.lastIndexOf('.');
                 if (dot > 0 && (decorator.endsWith(".before_request") || decorator.endsWith(".before_app_request"))) {
-                    FlaskObject owner = flaskObjects.get(builder.qualify(decorator.substring(0, dot), module.body, Map.of()));
+                    FlaskObject owner = flaskObject(module, parentName(fn.qualifiedName()), decorator.substring(0, dot));
                     if (owner != null) {
                         owner.hooks().add("before_request:" + fn.name());
                     }
@@ -251,7 +472,7 @@ final class PythonWebFrameworks {
                     continue;
                 }
                 String verb = FLASK_VERBS.get(module.text(function.getChildByFieldName("attribute")));
-                FlaskObject object = flaskObjects.get(builder.qualify(module.text(function.getChildByFieldName("object")), module.body, Map.of()));
+                FlaskObject object = flaskObject(module, parentName(fn.qualifiedName()), module.text(function.getChildByFieldName("object")));
                 if (verb == null || object == null || object.kind().equals("namespace") || object.kind().equals("api")) {
                     continue;
                 }
@@ -274,7 +495,7 @@ final class PythonWebFrameworks {
                 if (!function.getType().equals("attribute") || !module.text(function.getChildByFieldName("attribute")).equals("route")) {
                     continue;
                 }
-                FlaskObject object = flaskObjects.get(builder.qualify(module.text(function.getChildByFieldName("object")), module.body, Map.of()));
+                FlaskObject object = flaskObject(module, parentName(cls.qualifiedName()), module.text(function.getChildByFieldName("object")));
                 if (object == null) {
                     continue;
                 }
@@ -285,19 +506,20 @@ final class PythonWebFrameworks {
             }
         }
         // app.add_url_rule("/x", view_func=…), api.add_resource(Resource, "/a", "/b")
-        for (TSNode call : PythonGraphBuilder.calls(module.root, true)) {
+        for (ScopedCall scoped : scopedCalls(module)) {
+            TSNode call = scoped.call();
             TSNode function = call.getChildByFieldName("function");
             if (!function.getType().equals("attribute")) {
                 continue;
             }
             String method = module.text(function.getChildByFieldName("attribute"));
-            FlaskObject object = flaskObjects.get(builder.qualify(module.text(function.getChildByFieldName("object")), module.body, Map.of()));
+            FlaskObject object = flaskObject(module, scoped.scope(), module.text(function.getChildByFieldName("object")));
             if (object == null) {
                 continue;
             }
             TSNode args = call.getChildByFieldName("arguments");
             if (method.equals("add_url_rule")) {
-                addUrlRule(module, call, args, object);
+                addUrlRule(module, scoped.scope(), call, args, object);
             } else if (method.equals("add_resource")) {
                 List<TSNode> positional = positionals(args);
                 if (positional.isEmpty()) {
@@ -320,7 +542,7 @@ final class PythonWebFrameworks {
         }
     }
 
-    private void addUrlRule(PythonModule module, TSNode call, TSNode args, FlaskObject object) {
+    private void addUrlRule(PythonModule module, String scope, TSNode call, TSNode args, FlaskObject object) {
         List<TSNode> positional = positionals(args);
         String rule = ruleArgument(module, args);
         TSNode view = PythonGraphBuilder.keywordArgument(module, args, "view_func");
@@ -337,7 +559,11 @@ final class PythonWebFrameworks {
                 addClassView(cls, path, module, call, "flask", object, null);
                 continue;
             }
-            FunctionInfo fn = builder.projectFunction(builder.qualify(module.text(view), module.body, Map.of()));
+            // 팩터리 안에서 정의한 뷰 함수(같은 범위의 def)부터 찾는다
+            FunctionInfo fn = module.text(view).matches("\\w+") ? module.functions.get(scope + "." + module.text(view)) : null;
+            if (fn == null) {
+                fn = builder.projectFunction(builder.qualify(module.text(view), module.body, Map.of()));
+            }
             if (fn == null) {
                 continue;
             }

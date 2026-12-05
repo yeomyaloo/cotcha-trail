@@ -83,12 +83,7 @@ final class PythonModule {
                     owner.methods().put(fnName, fn);
                 }
                 // 중첩 함수·클래스도 따로 색인한다 (바깥 함수 이름을 이름 앞에 붙임)
-                TSNode fnBody = def.getChildByFieldName("body");
-                for (TSNode inner : namedChildren(fnBody)) {
-                    if (isDefinition(inner)) {
-                        indexStatement(inner, null, qualified);
-                    }
-                }
+                indexNestedDefinitions(def.getChildByFieldName("body"), qualified);
             }
             case "class_definition" -> {
                 String clsName = text(def.getChildByFieldName("name"));
@@ -131,6 +126,20 @@ final class PythonModule {
             }
         }
     }
+
+    /** 함수 몸체 안의 정의. if·try·with·for·while 블록 안에 둔 것도 (if datastore: @bp.route(...) def f(): …) */
+    private void indexNestedDefinitions(TSNode block, String scope) {
+        for (TSNode inner : namedChildren(block)) {
+            if (isDefinition(inner)) {
+                indexStatement(inner, null, scope);
+            } else if (NESTED_BLOCKS.contains(inner.getType())) {
+                indexNestedDefinitions(inner, scope);
+            }
+        }
+    }
+
+    private static final java.util.Set<String> NESTED_BLOCKS = java.util.Set.of("block", "if_statement", "elif_clause",
+            "else_clause", "try_statement", "except_clause", "finally_clause", "with_statement", "for_statement", "while_statement");
 
     private static boolean isDefinition(TSNode node) {
         String type = node.getType();
