@@ -587,7 +587,7 @@ final class PythonWebFrameworks {
         module.moduleAssignments.forEach((variable, value) -> {
             if (value.getType().equals("call")) {
                 String callee = builder.qualify(module.text(value.getChildByFieldName("function")), module.body, Map.of());
-                if (callee != null && DRF_ROUTERS.contains(callee)) {
+                if (callee != null && (DRF_ROUTERS.contains(callee) || isDrfRouterSubclass(callee))) {
                     drfRegistrations.put(module.name + "." + variable, new ArrayList<>());
                     drfRouterModules.put(module.name + "." + variable, module);
                 }
@@ -602,6 +602,24 @@ final class PythonWebFrameworks {
                 }
             }
         }
+    }
+
+    /** class NetBoxRouter(DefaultRouter) 처럼 DRF 라우터를 상속한 프로젝트 클래스인지 */
+    private boolean isDrfRouterSubclass(String qualified) {
+        ClassInfo cls = builder.projectClass(qualified);
+        if (cls == null) {
+            return false;
+        }
+        List<ClassInfo> lineage = new ArrayList<>(List.of(cls));
+        lineage.addAll(builder.ancestors(cls));
+        for (ClassInfo c : lineage) {
+            for (String base : c.bases()) {
+                if (DRF_ROUTERS.contains(builder.qualify(base, c.module().body, Map.of()))) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private void addDjangoRoutes() {
@@ -1011,21 +1029,53 @@ final class PythonWebFrameworks {
         }
     }
 
-    /** urlpatterns = […] 와 urlpatterns += … 의 식들 */
+    /** 모듈 최상위 문장 아래로 따라 들어가는 블록 (if settings.DEBUG: urlpatterns += …, try: …) */
+    private static final Set<String> URLPATTERN_BLOCKS = Set.of("if_statement", "elif_clause", "else_clause", "try_statement",
+            "except_clause", "finally_clause", "with_statement", "block");
+
+    /** urlpatterns = […], urlpatterns += …, urlpatterns.append(…)·extend(…) 의 식들 (if·try 블록 안 포함) */
     private static List<TSNode> urlpatterns(PythonModule module) {
         List<TSNode> result = new ArrayList<>();
         TSNode assigned = module.moduleAssignments.get("urlpatterns");
         if (assigned != null) {
             result.add(assigned);
         }
-        for (TSNode statement : namedChildren(module.root)) {
+        collectUrlpatternChanges(module, module.root, result, 0);
+        return result;
+    }
+
+    private static void collectUrlpatternChanges(PythonModule module, TSNode node, List<TSNode> out, int depth) {
+        if (depth > MAX_DEPTH) {
+            return;
+        }
+        for (TSNode statement : namedChildren(node)) {
+            if (URLPATTERN_BLOCKS.contains(statement.getType())) {
+                collectUrlpatternChanges(module, statement, out, depth + 1);
+                continue;
+            }
             TSNode expr = statement.getType().equals("expression_statement") ? firstNamedChild(statement) : null;
-            if (!isNull(expr) && expr.getType().equals("augmented_assignment")
+            if (isNull(expr)) {
+                continue;
+            }
+            if (expr.getType().equals("augmented_assignment") && module.text(expr.getChildByFieldName("left")).equals("urlpatterns")) {
+                out.add(expr.getChildByFieldName("right"));
+            } else if (depth > 0 && expr.getType().equals("assignment")
                     && module.text(expr.getChildByFieldName("left")).equals("urlpatterns")) {
-                result.add(expr.getChildByFieldName("right"));
+                // if 블록 안에서 다시 대입한 목록 (최상위 대입은 moduleAssignments 가 이미 가짐)
+                out.add(expr.getChildByFieldName("right"));
+            } else if (expr.getType().equals("call")) {
+                TSNode function = expr.getChildByFieldName("function");
+                if (function.getType().equals("attribute") && module.text(function.getChildByFieldName("object")).equals("urlpatterns")) {
+                    String method = module.text(function.getChildByFieldName("attribute"));
+                    TSNode first = PythonGraphBuilder.firstPositional(expr.getChildByFieldName("arguments"));
+                    if (first != null && (method.equals("append") || method.equals("extend") || method.equals("insert"))) {
+                        // insert(0, path(...)) 는 두 번째 인자
+                        List<TSNode> args = positionals(expr.getChildByFieldName("arguments"));
+                        out.add(method.equals("insert") && args.size() >= 2 ? args.get(1) : first);
+                    }
+                }
             }
         }
-        return result;
     }
 
     private void emitModule(PythonModule module, String prefix, Set<String> visiting, int depth) {
@@ -1056,11 +1106,24 @@ final class PythonWebFrameworks {
                     emitRouter(router, prefix);
                 }
             }
+            case "list_splat" ->
+                    // [*router.urls, path(...)]
+                    emitPatterns(module, firstNamedChild(expr), prefix, visiting, depth + 1);
             case "identifier" -> {
-                // api_patterns = [...] 로 따로 둔 목록
+                // api_patterns = [...] 로 따로 둔 목록. 다른 모듈에서 import 한 목록이면 그 모듈에서 찾는다
                 TSNode value = module.moduleAssignments.get(module.text(expr));
+                PythonModule owner = module;
+                if (value == null) {
+                    String qualified = builder.qualify(module.text(expr), module.body, Map.of());
+                    int dot = qualified == null ? -1 : qualified.lastIndexOf('.');
+                    PythonModule other = dot < 0 ? null : builder.moduleBySuffix(qualified.substring(0, dot));
+                    if (other != null && other != module) {
+                        owner = other;
+                        value = other.moduleAssignments.get(qualified.substring(dot + 1));
+                    }
+                }
                 if (value != null && !value.getType().equals("call")) {
-                    emitPatterns(module, value, prefix, visiting, depth + 1);
+                    emitPatterns(owner, value, prefix, visiting, depth + 1);
                 }
             }
             case "call" -> emitPathCall(module, expr, prefix, visiting, depth);
@@ -1076,13 +1139,21 @@ final class PythonWebFrameworks {
         }
         TSNode args = call.getChildByFieldName("arguments");
         List<TSNode> positional = positionals(args);
-        String route = PythonGraphBuilder.stringValue(module, positional.isEmpty() ? PythonGraphBuilder.keywordArgument(module, args, "route") : positional.get(0));
+        TSNode routeNode = positional.isEmpty() ? PythonGraphBuilder.keywordArgument(module, args, "route") : positional.get(0);
         TSNode view = positional.size() >= 2 ? positional.get(1) : PythonGraphBuilder.keywordArgument(module, args, "view");
-        if (route == null || view == null) {
+        if (routeNode == null || view == null) {
             return;
         }
+        // path(settings.BASE_PATH, include(...)), path(f"{prefix}admin/", ...): 하위 경로 배포용 접두사는 값을 모르면 "" 로 본다
+        // (버리면 그 아래 include 전체가 사라진다)
+        String route = builder.resolvedString(module, routeNode);
+        if (route == null) {
+            route = "";
+        }
         String path = PythonGraphBuilder.joinPath(prefix, route.replaceFirst("^\\^", "").replaceFirst("\\$$", ""));
-        if (view.getType().equals("call")) {
+        // login_required(ensure_csrf_cookie(IndexView.as_view())) 처럼 감싼 뷰: 감싼 함수는 인증 단서로 남긴다
+        List<String> wrappers = new ArrayList<>();
+        while (view.getType().equals("call") && wrappers.size() < MAX_DEPTH) {
             String viewCallee = builder.qualify(module.text(view.getChildByFieldName("function")), module.body, Map.of());
             if (viewCallee != null && DJANGO_INCLUDES.contains(viewCallee)) {
                 emitInclude(module, PythonGraphBuilder.firstPositional(view.getChildByFieldName("arguments")), path, visiting, depth);
@@ -1091,14 +1162,22 @@ final class PythonWebFrameworks {
             ClassInfo cls = asViewClass(module, view);
             if (cls != null) {
                 TSNode mapping = PythonGraphBuilder.firstPositional(view.getChildByFieldName("arguments"));
-                addClassView(cls, path, module, call, "django", null, mapping != null && mapping.getType().equals("dictionary") ? mapping : null);
+                addClassView(cls, path, module, call, "django", null, mapping != null && mapping.getType().equals("dictionary") ? mapping : null, wrappers);
+                return;
             }
-            return;
+            TSNode inner = PythonGraphBuilder.firstPositional(view.getChildByFieldName("arguments"));
+            if (inner == null) {
+                return;
+            }
+            wrappers.add(module.text(view.getChildByFieldName("function")));
+            view = inner;
         }
         FunctionInfo fn = builder.projectFunction(builder.qualify(module.text(view), module.body, Map.of()));
         if (fn != null) {
+            List<String> guards = new ArrayList<>(wrappers);
+            guards.addAll(guards(fn.decorators(), null));
             for (String method : djangoFunctionMethods(fn)) {
-                addEntry(method, path, fn.qualifiedName(), List.of(fn), fn.module(), fn.outer(), "django", guards(fn.decorators(), null));
+                addEntry(method, path, fn.qualifiedName(), List.of(fn), fn.module(), fn.outer(), "django", List.copyOf(new LinkedHashSet<>(guards)));
             }
         }
     }
@@ -1234,7 +1313,13 @@ final class PythonWebFrameworks {
      */
     private void addClassView(ClassInfo cls, String path, PythonModule declaredIn, TSNode declaration, String framework,
                               FlaskObject flaskObject, TSNode mapping) {
-        List<String> guards = classGuards(cls);
+        addClassView(cls, path, declaredIn, declaration, framework, flaskObject, mapping, List.of());
+    }
+
+    /** @param wrappers 뷰를 감싼 함수 (login_required(View.as_view()) 의 login_required). 인증 단서로 붙인다 */
+    private void addClassView(ClassInfo cls, String path, PythonModule declaredIn, TSNode declaration, String framework,
+                              FlaskObject flaskObject, TSNode mapping, List<String> wrappers) {
+        List<String> guards = mergeGuards(wrappers, classGuards(cls));
         if (flaskObject != null) {
             guards = mergeGuards(guards, flaskHooks(flaskObject, 0));
         }
@@ -1421,14 +1506,7 @@ final class PythonWebFrameworks {
     }
 
     private static List<TSNode> positionals(TSNode args) {
-        List<TSNode> result = new ArrayList<>();
-        for (TSNode child : namedChildren(args)) {
-            String type = child.getType();
-            if (!type.equals("keyword_argument") && !type.equals("list_splat") && !type.equals("dictionary_splat") && !type.equals("comment")) {
-                result.add(child);
-            }
-        }
-        return result;
+        return PythonGraphBuilder.positionalArguments(args);
     }
 
     /** methods=["GET", "POST"] → [GET, POST]. 없으면 기본값 */

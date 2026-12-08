@@ -67,11 +67,23 @@ final class PythonGraphBuilder {
     private final Map<String, PythonModule> moduleBySuffix = new HashMap<>();
     private final Map<String, FunctionInfo> functions = new LinkedHashMap<>();
     private final Map<String, ClassInfo> classes = new LinkedHashMap<>();
-    /** FastAPI 앱·라우터 변수(모듈.변수) → 그 라우터의 prefix 들 (include_router 로 붙은 경로 포함) */
+    /** FastAPI 앱·라우터 변수(모듈.변수) → 라우터 (자기 prefix·dependencies 와 어디에 붙었는지) */
     private final Map<String, Router> routers = new LinkedHashMap<>();
     private final Set<String> createdBodies = new HashSet<>();
 
-    private record Router(String key, String ownPrefix, List<String> includedPrefixes, List<String> dependencies) {
+    /**
+     * @param dependencies 라우터를 만들 때 준 dependencies (APIRouter 하위 클래스가 super().__init__ 에 넘긴 것 포함)
+     * @param includes     이 라우터를 붙인 include_router·mount 들
+     */
+    private record Router(String key, String ownPrefix, List<Include> includes, List<String> dependencies) {
+    }
+
+    /** parent.include_router(child, prefix=, dependencies=) 또는 parent.mount(prefix, child). parent 를 모르면 null */
+    private record Include(String parent, String prefix, List<String> dependencies) {
+    }
+
+    /** 라우터가 실제로 열리는 경로 접두사(자기 prefix 포함)와 거기까지 쌓인 의존 함수 */
+    private record Mounted(String prefix, List<String> dependencies) {
     }
 
     /** @param root 저장소 폴더 (.env 처럼 Python 이 아닌 설정 파일을 읽을 때) */
@@ -193,38 +205,158 @@ final class PythonGraphBuilder {
                 return;
             }
             String callee = qualify(module.text(value.getChildByFieldName("function")), module.body, Map.of());
-            if (callee != null && FASTAPI_APP_TYPES.contains(callee)) {
+            if (callee == null) {
+                return;
+            }
+            ClassInfo subclass = FASTAPI_APP_TYPES.contains(callee) ? null : fastApiSubclass(callee);
+            if (FASTAPI_APP_TYPES.contains(callee) || subclass != null) {
                 TSNode args = value.getChildByFieldName("arguments");
-                String prefix = stringValue(module, keywordArgument(module, args, "prefix"));
+                String prefix = resolvedString(module, keywordArgument(module, args, "prefix"));
+                List<String> dependencies = dependencyNames(module, keywordArgument(module, args, "dependencies"));
+                if (subclass != null) {
+                    dependencies.addAll(constructorDependencies(subclass));
+                }
                 routers.put(module.name + "." + variable, new Router(module.name + "." + variable,
-                        prefix == null ? "" : prefix, new ArrayList<>(), dependencyNames(module, keywordArgument(module, args, "dependencies"))));
+                        prefix == null ? "" : prefix, new ArrayList<>(), dependencies));
             }
         });
     }
 
-    /** app.include_router(users.router, prefix="/api") 로 붙은 경로 */
+    private final Map<String, Boolean> routerSubclasses = new HashMap<>();
+
+    /**
+     * 앱·라우터 타입(FastAPI, APIRouter, DRF 라우터, Flask·Blueprint)을 상속한 프로젝트 클래스인지.
+     * class NetBoxRouter(DefaultRouter), class UserAPIRouter(APIRouter) 로 만든 변수도 라우터로 본다
+     */
+    boolean isRouterSubclass(String qualified) {
+        if (qualified == null) {
+            return false;
+        }
+        Boolean known = routerSubclasses.get(qualified);
+        if (known != null) {
+            return known;
+        }
+        routerSubclasses.put(qualified, false);
+        ClassInfo cls = projectClass(qualified);
+        boolean result = false;
+        if (cls != null) {
+            List<ClassInfo> lineage = new ArrayList<>(List.of(cls));
+            lineage.addAll(ancestors(cls));
+            outer:
+            for (ClassInfo c : lineage) {
+                for (String base : c.bases()) {
+                    String resolved = qualify(base, c.module().body, Map.of());
+                    if (resolved != null && (FASTAPI_APP_TYPES.contains(resolved) || PythonWebFrameworks.ROUTER_OBJECT_TYPES.contains(resolved))) {
+                        result = true;
+                        break outer;
+                    }
+                }
+            }
+        }
+        routerSubclasses.put(qualified, result);
+        return result;
+    }
+
+    /** class UserAPIRouter(APIRouter) 처럼 FastAPI 앱·라우터를 상속한 프로젝트 클래스. 아니면 null */
+    private ClassInfo fastApiSubclass(String qualified) {
+        ClassInfo cls = projectClass(qualified);
+        if (cls == null) {
+            return null;
+        }
+        List<ClassInfo> lineage = new ArrayList<>(List.of(cls));
+        lineage.addAll(ancestors(cls));
+        for (ClassInfo c : lineage) {
+            for (String base : c.bases()) {
+                if (FASTAPI_APP_TYPES.contains(qualify(base, c.module().body, Map.of()))) {
+                    return cls;
+                }
+            }
+        }
+        return null;
+    }
+
+    /** 라우터 하위 클래스(와 그 상위)의 __init__ 이 super().__init__(dependencies=[Depends(...)]) 로 거는 의존 함수 */
+    private List<String> constructorDependencies(ClassInfo cls) {
+        List<String> result = new ArrayList<>();
+        List<ClassInfo> lineage = new ArrayList<>(List.of(cls));
+        lineage.addAll(ancestors(cls));
+        for (ClassInfo c : lineage) {
+            FunctionInfo init = c.methods().get("__init__");
+            if (init == null) {
+                continue;
+            }
+            for (TSNode call : calls(init.node(), true)) {
+                String function = c.module().text(call.getChildByFieldName("function"));
+                if (function.startsWith("super(") && function.endsWith(".__init__")) {
+                    result.addAll(dependencyNames(c.module(), keywordArgument(c.module(), call.getChildByFieldName("arguments"), "dependencies")));
+                }
+            }
+        }
+        return result;
+    }
+
+    /** app.include_router(users.router, prefix="/api", dependencies=[...]) 와 app.mount("/api/v1", app=sub_app) 로 붙은 경로 */
     private void collectIncludes(PythonModule module) {
         for (TSNode call : calls(module.root, false)) {
             TSNode function = call.getChildByFieldName("function");
-            if (!function.getType().equals("attribute")
-                    || !module.text(function.getChildByFieldName("attribute")).equals("include_router")) {
+            if (!function.getType().equals("attribute")) {
+                continue;
+            }
+            String attribute = module.text(function.getChildByFieldName("attribute"));
+            if (!attribute.equals("include_router") && !attribute.equals("mount")) {
                 continue;
             }
             Router parent = router(qualify(module.text(function.getChildByFieldName("object")), module.body, Map.of()));
             TSNode args = call.getChildByFieldName("arguments");
-            TSNode first = firstPositional(args);
-            if (first == null) {
+            List<TSNode> positional = positionalArguments(args);
+            TSNode childNode;
+            String prefix;
+            List<String> dependencies;
+            if (attribute.equals("include_router")) {
+                childNode = positional.isEmpty() ? keywordArgument(module, args, "router") : positional.get(0);
+                prefix = resolvedString(module, keywordArgument(module, args, "prefix"));
+                dependencies = dependencyNames(module, keywordArgument(module, args, "dependencies"));
+            } else {
+                // mount 는 정적 파일(StaticFiles) 등 라우터가 아닌 것도 붙이므로, 아는 라우터일 때만 본다
+                childNode = positional.size() >= 2 ? positional.get(1) : keywordArgument(module, args, "app");
+                prefix = resolvedString(module, positional.isEmpty() ? keywordArgument(module, args, "path") : positional.get(0));
+                dependencies = new ArrayList<>();
+            }
+            Router child = childNode == null ? null : router(qualify(module.text(childNode), module.body, Map.of()));
+            if (child == null || child == parent) {
                 continue;
             }
-            Router child = router(qualify(module.text(first), module.body, Map.of()));
-            if (child == null) {
-                continue;
-            }
-            String prefix = stringValue(module, keywordArgument(module, args, "prefix"));
-            String parentPrefix = parent == null ? "" : parent.ownPrefix();
-            child.includedPrefixes().add(joinPath(parentPrefix, prefix == null ? "" : prefix));
-            child.dependencies().addAll(dependencyNames(module, keywordArgument(module, args, "dependencies")));
+            child.includes().add(new Include(parent == null ? null : parent.key(), prefix == null ? "" : prefix, dependencies));
         }
+    }
+
+    /**
+     * 라우터가 열리는 접두사들. include_router·mount 를 거슬러 올라가며 조상 라우터의 prefix 와 dependencies 를 모두 쌓는다
+     * (app → api_router(prefix="/api/v1") → users.router 면 users 의 라우트는 /api/v1 아래, 조상의 Depends 도 받음).
+     * 어디에도 붙지 않았으면 자기 prefix 만.
+     */
+    private List<Mounted> mounted(Router router, Set<String> visiting) {
+        if (router.includes().isEmpty() || !visiting.add(router.key())) {
+            return List.of(new Mounted(router.ownPrefix(), router.dependencies()));
+        }
+        Map<String, Mounted> result = new LinkedHashMap<>();
+        for (Include include : router.includes()) {
+            Router parent = include.parent() == null ? null : routers.get(include.parent());
+            List<Mounted> above = parent == null ? List.of(new Mounted("", List.of())) : mounted(parent, visiting);
+            for (Mounted m : above) {
+                List<String> dependencies = new ArrayList<>(m.dependencies());
+                dependencies.addAll(include.dependencies());
+                dependencies.addAll(router.dependencies());
+                String prefix = joinPath(joinPath(m.prefix(), include.prefix()), router.ownPrefix());
+                result.merge(prefix, new Mounted(prefix, dependencies), (a, b) -> {
+                    List<String> merged = new ArrayList<>(a.dependencies());
+                    b.dependencies().stream().filter(d -> !merged.contains(d)).forEach(merged::add);
+                    return new Mounted(prefix, merged);
+                });
+            }
+        }
+        visiting.remove(router.key());
+        return List.copyOf(result.values());
     }
 
     /** 정규화 이름 → 라우터. 모듈 이름은 접미사로 맞춘다 (app.api.scan.router ↔ backend.app.api.scan.router) */
@@ -276,13 +408,15 @@ final class PythonGraphBuilder {
                 httpMethod = methodsArgument(module, keywordArgument(module, args, "methods"));
             }
 
-            Set<String> dependencies = new LinkedHashSet<>(router.dependencies());
-            dependencies.addAll(dependencyNames(module, keywordArgument(module, args, "dependencies")));
-            dependencies.addAll(parameterDependencies(fn));
+            List<String> routeDependencies = new ArrayList<>(dependencyNames(module, keywordArgument(module, args, "dependencies")));
+            routeDependencies.addAll(parameterDependencies(fn));
+            Set<String> allDependencies = new LinkedHashSet<>();
 
-            List<String> prefixes = router.includedPrefixes().isEmpty() ? List.of("") : router.includedPrefixes();
-            for (String included : prefixes) {
-                String fullPath = joinPath(joinPath(included, router.ownPrefix()), path);
+            for (Mounted mount : mounted(router, new HashSet<>())) {
+                String fullPath = joinPath(mount.prefix(), path);
+                Set<String> dependencies = new LinkedHashSet<>(mount.dependencies());
+                dependencies.addAll(routeDependencies);
+                allDependencies.addAll(dependencies);
                 Map<String, Object> props = new LinkedHashMap<>();
                 props.put("httpMethod", httpMethod);
                 props.put("path", fullPath);
@@ -296,7 +430,7 @@ final class PythonGraphBuilder {
                 draft.addEdge(entryKey, methodKey(fn), CodeEdgeKind.ROUTES_TO);
             }
             // Depends 로 요청마다 실행되는 함수는 핸들러가 부르는 것으로 본다 (인증·DB 세션 등)
-            for (String dependency : dependencies) {
+            for (String dependency : allDependencies) {
                 FunctionInfo target = projectFunction(dependency);
                 if (target != null) {
                     draft.addEdge(methodKey(fn), methodKey(target), CodeEdgeKind.CALLS);
@@ -664,7 +798,8 @@ final class PythonGraphBuilder {
             if (value.getType().equals("call")) {
                 String callee = qualify(module.text(value.getChildByFieldName("function")), module.body, Map.of(), depth + 1);
                 // 라우터·앱 변수는 변수 자체를 가리키고, 그 밖의 객체는 만든 타입을 가리킨다
-                if (callee != null && (FASTAPI_APP_TYPES.contains(callee) || PythonWebFrameworks.ROUTER_OBJECT_TYPES.contains(callee))) {
+                if (callee != null && (FASTAPI_APP_TYPES.contains(callee) || PythonWebFrameworks.ROUTER_OBJECT_TYPES.contains(callee)
+                        || isRouterSubclass(callee))) {
                     return module.name + "." + head + rest;
                 }
                 return callee == null ? null : callee + rest;
@@ -795,6 +930,22 @@ final class PythonGraphBuilder {
         return null;
     }
 
+    /** 위치 인자들 (키워드 인자, *args, **kwargs 빼고) */
+    static List<TSNode> positionalArguments(TSNode args) {
+        List<TSNode> result = new ArrayList<>();
+        if (isNull(args)) {
+            return result;
+        }
+        for (TSNode child : namedChildren(args)) {
+            String type = child.getType();
+            if (!type.equals("keyword_argument") && !type.equals("list_splat") && !type.equals("dictionary_splat")
+                    && !type.equals("comment")) {
+                result.add(child);
+            }
+        }
+        return result;
+    }
+
     static TSNode keywordArgument(PythonModule module, TSNode args, String name) {
         if (isNull(args)) {
             return null;
@@ -826,6 +977,116 @@ final class PythonGraphBuilder {
             }
         }
         return sb.toString();
+    }
+
+    /**
+     * 경로·접두사 식의 문자열 값. 문자열, 상수 이름(다른 모듈에서 import 한 것 포함), 설정 객체 속성
+     * (settings = Settings() 의 class Settings: API_V1_STR = "/api/v1"), + 로 이은 식을 푼다.
+     * f-string 의 {식} 은 같은 방법으로 풀고 못 풀면 빈 문자열로 본다 (하위 경로 배포용 접두사 변수 등, 대개 기본값이 ""). 모르면 null
+     */
+    String resolvedString(PythonModule module, TSNode node) {
+        return resolvedString(module, node, 0);
+    }
+
+    private String resolvedString(PythonModule module, TSNode node, int depth) {
+        if (node == null || node.isNull() || depth > 6) {
+            return null;
+        }
+        switch (node.getType()) {
+            case "string" -> {
+                StringBuilder sb = new StringBuilder();
+                for (TSNode child : namedChildren(node)) {
+                    switch (child.getType()) {
+                        case "string_content" -> sb.append(module.text(child));
+                        case "interpolation" -> {
+                            String value = resolvedString(module, firstNamedChild(child), depth + 1);
+                            sb.append(value == null ? "" : value);
+                        }
+                        default -> {
+                        }
+                    }
+                }
+                return sb.toString();
+            }
+            case "concatenated_string" -> {
+                StringBuilder sb = new StringBuilder();
+                for (TSNode child : namedChildren(node)) {
+                    String value = resolvedString(module, child, depth + 1);
+                    if (value == null) {
+                        return null;
+                    }
+                    sb.append(value);
+                }
+                return sb.toString();
+            }
+            case "identifier", "attribute" -> {
+                if (node.getType().equals("identifier")) {
+                    TSNode value = module.moduleAssignments.get(module.text(node));
+                    if (value != null) {
+                        return resolvedString(module, value, depth + 1);
+                    }
+                }
+                return constantValue(qualify(module.text(node), module.body, Map.of()), depth + 1);
+            }
+            case "parenthesized_expression" -> {
+                return resolvedString(module, firstNamedChild(node), depth + 1);
+            }
+            case "binary_operator" -> {
+                TSNode operator = node.getChildByFieldName("operator");
+                if (operator == null || operator.isNull() || !module.text(operator).equals("+")) {
+                    return null;
+                }
+                String left = resolvedString(module, node.getChildByFieldName("left"), depth + 1);
+                String right = resolvedString(module, node.getChildByFieldName("right"), depth + 1);
+                return left == null || right == null ? null : left + right;
+            }
+            default -> {
+                return null;
+            }
+        }
+    }
+
+    /** 정규화 이름(모듈.상수, 모듈.객체.속성, 모듈.클래스.속성)의 문자열 값. 모르면 null */
+    private String constantValue(String qualified, int depth) {
+        if (qualified == null || depth > 6) {
+            return null;
+        }
+        int dot = qualified.lastIndexOf('.');
+        if (dot < 0) {
+            return null;
+        }
+        String owner = qualified.substring(0, dot);
+        String name = qualified.substring(dot + 1);
+        PythonModule module = moduleBySuffix.get(owner);
+        if (module != null) {
+            TSNode value = module.moduleAssignments.get(name);
+            return value == null ? null : resolvedString(module, value, depth + 1);
+        }
+        ClassInfo cls = projectClass(owner);
+        int ownerDot = owner.lastIndexOf('.');
+        if (cls == null && ownerDot > 0) {
+            // 모듈.객체.속성: 객체 = 클래스() 면 그 클래스의 속성 기본값
+            PythonModule objectModule = moduleBySuffix.get(owner.substring(0, ownerDot));
+            TSNode object = objectModule == null ? null : objectModule.moduleAssignments.get(owner.substring(ownerDot + 1));
+            if (object != null && object.getType().equals("call")) {
+                cls = projectClass(qualify(objectModule.text(object.getChildByFieldName("function")), objectModule.body, Map.of()));
+            }
+        }
+        if (cls == null) {
+            return null;
+        }
+        List<ClassInfo> lineage = new ArrayList<>(List.of(cls));
+        lineage.addAll(ancestors(cls));
+        for (ClassInfo c : lineage) {
+            for (TSNode statement : namedChildren(c.node().getChildByFieldName("body"))) {
+                TSNode expr = statement.getType().equals("expression_statement") ? firstNamedChild(statement) : null;
+                if (!isNull(expr) && expr.getType().equals("assignment") && c.module().text(expr.getChildByFieldName("left")).equals(name)) {
+                    // API_V1_STR = "/api/v1" 와 API_V1_STR: str = "/api/v1"
+                    return resolvedString(c.module(), expr.getChildByFieldName("right"), depth + 1);
+                }
+            }
+        }
+        return null;
     }
 
     static String methodKey(FunctionInfo fn) {

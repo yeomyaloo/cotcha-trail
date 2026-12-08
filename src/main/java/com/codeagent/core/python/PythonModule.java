@@ -91,8 +91,11 @@ final class PythonModule {
                 List<String> bases = new ArrayList<>();
                 TSNode superclasses = def.getChildByFieldName("superclasses");
                 for (TSNode base : namedChildren(superclasses)) {
-                    if (base.getType().equals("identifier") || base.getType().equals("attribute")) {
-                        bases.add(text(base));
+                    // 제네릭 첨자(ModelViewSet[Tag], Generic[T])는 앞의 클래스 이름만 본다
+                    TSNode named = base.getType().equals("subscript") ? base.getChildByFieldName("value") : base;
+                    if (named != null && !named.isNull()
+                            && (named.getType().equals("identifier") || named.getType().equals("attribute"))) {
+                        bases.add(text(named));
                     }
                 }
                 ClassInfo cls = new ClassInfo(qualified, clsName, this, def, statement, bases, decorators, new LinkedHashMap<>());
