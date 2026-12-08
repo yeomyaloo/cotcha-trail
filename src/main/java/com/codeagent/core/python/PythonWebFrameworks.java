@@ -1424,6 +1424,13 @@ final class PythonWebFrameworks {
     }
 
     /** 클래스 데코레이터, *Mixin 상속, permission_classes·authentication_classes·decorators·method_decorators 속성 */
+    /**
+     * 인증·권한과 관련된 Mixin 이름 (LoginRequiredMixin, PermissionRequiredMixin, UserPassesTestMixin, StaffRequiredMixin …).
+     * ETagMixin·BulkCreateModelMixin 같은 기능 Mixin 까지 단서로 붙이면 인증이 있는 것처럼 보여 판단을 흐린다
+     */
+    private static final java.util.regex.Pattern AUTH_MIXIN = java.util.regex.Pattern.compile(
+            "(?i)login|logged|perm|auth|staff|superuser|admin|owner|access|token|role|userpasses|restrict|protect|secur|csrf|verif|requir|signed|member");
+
     private List<String> classGuards(ClassInfo cls) {
         Set<String> result = new LinkedHashSet<>(cls.decorators());
         List<ClassInfo> lineage = new ArrayList<>(List.of(cls));
@@ -1431,7 +1438,7 @@ final class PythonWebFrameworks {
         for (ClassInfo c : lineage) {
             for (String base : c.bases()) {
                 String simple = base.substring(base.lastIndexOf('.') + 1);
-                if (simple.endsWith("Mixin") && !LIBRARY_ACTIONS.containsKey(simple)) {
+                if (simple.endsWith("Mixin") && !LIBRARY_ACTIONS.containsKey(simple) && AUTH_MIXIN.matcher(simple).find()) {
                     result.add(simple);
                 }
             }

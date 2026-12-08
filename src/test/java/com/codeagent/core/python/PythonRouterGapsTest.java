@@ -97,7 +97,16 @@ class PythonRouterGapsTest {
                 from proj.routers import ProjRouter
                 from proj.models import Tag
 
-                class TagViewSet(ModelViewSet[Tag]):
+                class ETagMixin:
+                    pass
+
+                class PassUserMixin:
+                    pass
+
+                class ObjectPermissionMixin:
+                    pass
+
+                class TagViewSet(ETagMixin, PassUserMixin, ObjectPermissionMixin, ModelViewSet[Tag]):
                     def get_queryset(self):
                         return Tag.objects.all()
 
@@ -214,6 +223,11 @@ class PythonRouterGapsTest {
                 "POST /api/tags -> proj.api.TagViewSet.create",
                 "GET /api/tags/{pk} -> proj.api.TagViewSet.retrieve",
                 "DELETE /api/tags/{pk} -> proj.api.TagViewSet.destroy");
+    }
+
+    @Test
+    void 인증과_무관한_Mixin_은_인증_단서로_달지_않는다() {
+        assertThat(entry("GET /api/tags ").props().get("guards")).isEqualTo(List.of("ObjectPermissionMixin"));
     }
 
     @Test
