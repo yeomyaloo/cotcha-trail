@@ -78,6 +78,14 @@ final class PythonModule {
                 String fnName = text(def.getChildByFieldName("name"));
                 String qualified = scope + "." + fnName;
                 FunctionInfo fn = new FunctionInfo(qualified, fnName, this, owner, def, statement, decorators);
+                FunctionInfo previous = functions.remove(qualified);
+                if (previous != null) {
+                    // 같은 이름으로 다시 정의하면 이름은 뒤의 것이 갖는다. 앞의 것도 데코레이터로 라우트에 이미
+                    // 등록됐을 수 있으니(@router.get 두 개에 같은 함수 이름) 줄 번호를 붙인 이름으로 남긴다
+                    String renamed = qualified + "@" + line(previous.outer());
+                    functions.put(renamed, new FunctionInfo(renamed, previous.name(), this, previous.owner(),
+                            previous.node(), previous.outer(), previous.decorators()));
+                }
                 functions.put(qualified, fn);
                 if (owner != null) {
                     owner.methods().put(fnName, fn);

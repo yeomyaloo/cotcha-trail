@@ -141,6 +141,24 @@ class PythonRouterGapsTest {
 
                 api = FastAPI()
                 app.mount("/v2", api)
+
+                from svc.reports import build_router
+                app.include_router(build_router("/reports"))
+
+                archived = build_router(prefix="/archive")
+                app.include_router(archived, prefix="/old")
+                """);
+        write("svc/reports.py", """
+                from fastapi import APIRouter
+
+                def build_router(prefix: str) -> APIRouter:
+                    router = APIRouter(prefix=prefix)
+
+                    @router.get("/{report_id}")
+                    def get_report(report_id: int):
+                        return report_id
+
+                    return router
                 """);
         write("svc/config.py", """
                 class Settings:
@@ -195,9 +213,22 @@ class PythonRouterGapsTest {
 
                 router = APIRouter(prefix="/items")
 
+                @router.get("/")
+                def list_items():
+                    return []
+
+                @router.get("/export")
+                def list_items(fmt: str = "csv"):
+                    return fmt
+
                 @router.get("/{item_id}")
                 def read_item(item_id: int):
                     return item_id
+
+                def health():
+                    return "ok"
+
+                router.add_api_route("/health", health, methods=["GET", "HEAD"])
                 """);
         write("svc/v2.py", """
                 from svc.main import api
@@ -259,6 +290,25 @@ class PythonRouterGapsTest {
     @Test
     void mount_한_하위_앱의_라우트에_접두사를_붙인다() {
         assertThat(entries()).contains("GET /v2/ping -> svc.v2.ping");
+    }
+
+    @Test
+    void 같은_이름으로_다시_정의한_핸들러의_라우트를_둘_다_찾는다() {
+        assertThat(entries()).contains(
+                "GET /api/v1/api/items -> svc.items.list_items@5",
+                "GET /api/v1/api/items/export -> svc.items.list_items");
+    }
+
+    @Test
+    void add_api_route_로_단_라우트를_찾는다() {
+        assertThat(entries()).contains("GET,HEAD /api/v1/api/items/health -> svc.items.health");
+    }
+
+    @Test
+    void 함수_안에서_만들어_돌려준_APIRouter_의_라우트를_찾는다() {
+        assertThat(entries()).contains(
+                "GET /reports/{report_id} -> svc.reports.build_router.get_report",
+                "GET /old/archive/{report_id} -> svc.reports.build_router.get_report");
     }
 
     @SuppressWarnings("unchecked")
