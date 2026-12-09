@@ -63,30 +63,45 @@ public final class PhpLanguage implements LanguageParser {
     @Override
     public void contribute(Path root, CodeGraphDraft draft, List<String> parseErrors) {
         PhpProject project = PhpProject.load(root, parseErrors);
-        new Builder(project, draft).build();
+        new Builder(project, draft, parseErrors).build();
     }
 
     private static final class Builder {
         private final PhpProject project;
         private final CodeGraphDraft draft;
+        private final List<String> parseErrors;
         private final Set<String> structured = new HashSet<>();
         private Set<String> handlers = Set.of();
 
-        Builder(PhpProject project, CodeGraphDraft draft) {
+        Builder(PhpProject project, CodeGraphDraft draft, List<String> parseErrors) {
             this.project = project;
             this.draft = draft;
+            this.parseErrors = parseErrors;
+        }
+
+        /** 함수·라우트 하나의 그래프 변환이 실패해도 나머지는 계속 (그 항목만 건너뜀) */
+        private void safely(String relative, Runnable body) {
+            try {
+                body.run();
+            } catch (RuntimeException e) {
+                parseErrors.add((relative == null ? "(php)" : relative) + ": 그래프 변환 건너뜀 (" + e.getMessage() + ")");
+            }
+        }
+
+        private static String fileOf(PhpFunc fn) {
+            return fn == null || fn.file() == null ? null : fn.file().filePath;
         }
 
         void build() {
             // 진입점을 먼저 찾는다: 익명 처리기(Route::get('/x', function () {...}))에 "GET /x" 같은 이름을 붙여 따로 색인한다
-            List<PhpRoutes.Route> routes = new PhpRoutes(project).detect();
+            List<PhpRoutes.Route> routes = new PhpRoutes(project, parseErrors).detect();
             handlers = PhpRoutes.handlerKeys(routes);
             List<PhpFunc> functions = project.functions();
-            functions.forEach(this::addStructure);
+            functions.forEach(fn -> safely(fileOf(fn), () -> addStructure(fn)));
             for (PhpFunc fn : functions) {
-                addCalls(fn);
+                safely(fileOf(fn), () -> addCalls(fn));
             }
-            routes.forEach(this::addEntryPoint);
+            routes.forEach(r -> safely(fileOf(r.handler()), () -> addEntryPoint(r)));
         }
 
         private void addStructure(PhpFunc fn) {
