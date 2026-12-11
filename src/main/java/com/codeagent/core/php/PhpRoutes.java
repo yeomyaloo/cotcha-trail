@@ -56,16 +56,27 @@ final class PhpRoutes {
 
     private final PhpProject project;
     private final List<Route> routes = new ArrayList<>();
+    private final List<String> parseErrors;
 
-    PhpRoutes(PhpProject project) {
+    PhpRoutes(PhpProject project, List<String> parseErrors) {
         this.project = project;
+        this.parseErrors = parseErrors;
+    }
+
+    /** 파일 하나의 라우트 탐지가 실패해도 나머지 파일은 계속 본다 (그 파일만 건너뜀) */
+    private void skip(String relative, RuntimeException e) {
+        parseErrors.add((relative == null ? "(php)" : relative) + ": 라우트 탐지 건너뜀 (" + e.getMessage() + ")");
     }
 
     List<Route> detect() {
         for (PhpFile file : project.files()) {
-            boolean apiFile = file.filePath.matches("(.*/)?routes/api\\.php");
-            Context root = new Context(apiFile ? "/api" : "", List.of(), null, null);
-            statements(file, project.topLevelStatements(file), root, project.main(file));
+            try {
+                boolean apiFile = file.filePath.matches("(.*/)?routes/api\\.php");
+                Context root = new Context(apiFile ? "/api" : "", List.of(), null, null);
+                statements(file, project.topLevelStatements(file), root, project.main(file));
+            } catch (RuntimeException e) {
+                skip(file.filePath, e);
+            }
         }
         symfony();
         slimAndCodeIgniter();
@@ -287,26 +298,30 @@ final class PhpRoutes {
 
     private void symfony() {
         for (PhpFunc fn : project.functions()) {
-            PhpClass cls = fn.owner();
-            if (cls == null || !fn.node().getType().equals("method_declaration")) {
-                continue;
-            }
-            PhpFile file = fn.file();
-            List<String[]> methodRoutes = routeAttributes(file, fn.node());
-            if (methodRoutes.isEmpty()) {
-                continue;
-            }
-            List<String[]> classRoutes = routeAttributes(file, cls.node);
-            List<String> prefixes = classRoutes.isEmpty() ? List.of("") : classRoutes.stream().map(r -> r[0]).toList();
-            List<String> guards = new ArrayList<>(guardAttributes(file, cls.node));
-            guards.addAll(guardAttributes(file, fn.node()));
-            for (String prefix : prefixes) {
-                for (String[] route : methodRoutes) {
-                    String path = EntryPointDetector.joinPath(prefix, route[0]);
-                    for (String method : route[1].split(",")) {
-                        add(method.isBlank() ? "ANY" : method.strip().toUpperCase(Locale.ROOT), path, fn, guards, "symfony");
+            try {
+                PhpClass cls = fn.owner();
+                if (cls == null || !fn.node().getType().equals("method_declaration")) {
+                    continue;
+                }
+                PhpFile file = fn.file();
+                List<String[]> methodRoutes = routeAttributes(file, fn.node());
+                if (methodRoutes.isEmpty()) {
+                    continue;
+                }
+                List<String[]> classRoutes = routeAttributes(file, cls.node);
+                List<String> prefixes = classRoutes.isEmpty() ? List.of("") : classRoutes.stream().map(r -> r[0]).toList();
+                List<String> guards = new ArrayList<>(guardAttributes(file, cls.node));
+                guards.addAll(guardAttributes(file, fn.node()));
+                for (String prefix : prefixes) {
+                    for (String[] route : methodRoutes) {
+                        String path = EntryPointDetector.joinPath(prefix, route[0]);
+                        for (String method : route[1].split(",")) {
+                            add(method.isBlank() ? "ANY" : method.strip().toUpperCase(Locale.ROOT), path, fn, guards, "symfony");
+                        }
                     }
                 }
+            } catch (RuntimeException e) {
+                skip(fn.file() == null ? null : fn.file().filePath, e);
             }
         }
     }
@@ -385,6 +400,7 @@ final class PhpRoutes {
 
     private void slimAndCodeIgniter() {
         for (PhpFile file : project.files()) {
+            try {
             for (TSNode call : PhpFile.descendants(file.root, Set.of("member_call_expression"), Set.of())) {
                 TSNode object = PhpFile.unwrap(field(call, "object"));
                 if (object == null || !object.getType().equals("variable_name")) {
@@ -410,6 +426,9 @@ final class PhpRoutes {
                         slimRoute(file, m.toUpperCase(Locale.ROOT), file.stringValue(args.get(1)), args.get(2), router, routeMiddleware, context, framework);
                     }
                 }
+            }
+            } catch (RuntimeException e) {
+                skip(file.filePath, e);
             }
         }
     }
@@ -437,9 +456,11 @@ final class PhpRoutes {
             if (!isParam) {
                 continue;
             }
+            // tree-sitter 의 getParent() 는 Java null 이 아니라 null-node 를 돌려주므로 isNull 로 걸러야 한다
+            // (== null 로는 안 걸러져 null-node 에 .getParent() 를 호출하다 TSException 이 난다)
             TSNode argument = current.getParent();
-            TSNode argumentsNode = argument == null ? null : argument.getParent();
-            TSNode groupCall = argumentsNode == null ? null : argumentsNode.getParent();
+            TSNode argumentsNode = isNull(argument) ? null : argument.getParent();
+            TSNode groupCall = isNull(argumentsNode) ? null : argumentsNode.getParent();
             if (!isNull(groupCall) && groupCall.getType().equals("member_call_expression")
                     && file.text(field(groupCall, "name")).equalsIgnoreCase("group")) {
                 TSNode parentObject = PhpFile.unwrap(field(groupCall, "object"));
@@ -575,6 +596,7 @@ final class PhpRoutes {
         Set<String> handled = new HashSet<>();
         routes.forEach(r -> handled.add(r.handler().file().filePath));
         for (PhpFile file : project.files()) {
+            try {
             PhpFunc main = project.main(file);
             if (main == null || handled.contains(file.filePath) || file.filePath.matches("(.*/)?routes/.*")
                     || file.filePath.startsWith("config/")) {
@@ -609,6 +631,9 @@ final class PhpRoutes {
                 }
             }
             add("ANY", "/" + path, main, List.copyOf(new LinkedHashSet<>(guards)), "php");
+            } catch (RuntimeException e) {
+                skip(file.filePath, e);
+            }
         }
     }
 
